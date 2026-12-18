@@ -1,10 +1,11 @@
+from collections import deque
 import serial
 import threading
 import time
 import json
 import os
 from PIL import Image, ImageDraw
-from helpers.playlist import sanitizePlaylistData
+from .playlist import sanitizePlaylistData
 
 class ESP32Communicator:
 
@@ -17,9 +18,11 @@ class ESP32Communicator:
         self._read_thread = None
         self._read_running = False
         self._write_thread = None
+        self._write_running = True
         self.callback = None
 
-        self.sendQueue = []
+        self.sendQueue = deque()
+        self._queue_condition = threading.Condition()
         self.restartWriteThread()
 
         if auto_connect:
@@ -27,11 +30,13 @@ class ESP32Communicator:
             self.startReadThread()
 
     def restartWriteThread(self):
-        if self._write_thread and self._write_thread.is_alive():
-            return
-        self._write_thread = threading.Thread(target=self.handleQueue, daemon=True)
-        self._write_thread.start()
-        return self._write_thread
+        with self._queue_condition:
+            if self._write_thread and self._write_thread.is_alive():
+                return self._write_thread
+            self._write_running = True
+            self._write_thread = threading.Thread(target=self.handleQueue, daemon=True)
+            self._write_thread.start()
+            return self._write_thread
 
     def restartReadThread(self):
         if self._read_thread and self._read_thread.is_alive():
@@ -41,14 +46,24 @@ class ESP32Communicator:
 
     # ---------------- SERIAL ---------------- #
     def addToQueue(self, opcode, payload=b""):
-        self.sendQueue.append((opcode, payload))
+        with self._queue_condition:
+            self.sendQueue.append((opcode, payload))
+            self._queue_condition.notify()
 
     def handleQueue(self):
         while True:
-            if self.sendQueue:
-                packet = self.sendQueue.pop(0)
+            with self._queue_condition:
+                while self._write_running and not self.sendQueue:
+                    self._queue_condition.wait()
+                if not self._write_running:
+                    return
+                packet = self.sendQueue.popleft()
+
+            try:
                 self.sendPacket(*packet)
-            time.sleep(0.01)  # small delay for stability
+            except Exception as error:
+                print(f"ESP32 write error: {error}", flush=True)
+                time.sleep(0.1)
     def setCallback(self,callback):
         self.callback = callback
 
@@ -60,6 +75,12 @@ class ESP32Communicator:
 
     def close(self):
         self.stopReadThread()
+        with self._queue_condition:
+            self._write_running = False
+            self._queue_condition.notify_all()
+        if self._write_thread:
+            self._write_thread.join(timeout=2)
+            self._write_thread = None
         if self.ser and self.ser.is_open:
             self.ser.close()
 
@@ -99,6 +120,8 @@ class ESP32Communicator:
                 time.sleep(0.2)
 
     def sendPacket(self, opcode, payload=b""):
+        if not self.ser or not self.ser.is_open:
+            raise serial.SerialException("ESP32 serial connection is not open")
         if isinstance(payload, str):
             payload = payload.encode("utf-8")
         length = len(payload)

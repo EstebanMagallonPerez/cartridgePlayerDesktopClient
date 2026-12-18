@@ -1,12 +1,14 @@
 import json
 import os
 import sys
+import threading
 import time
+from urllib.parse import quote
 import objc
 from Cocoa import NSApplication, NSObject, NSURL, NSImage, NSSize, NSTimer
 from PyObjCTools import AppHelper
 from AVFoundation import AVAudioPlayer
-from helpers.playlist import find_audio_file, handlePlaylist, loadSettings
+from .playlist import find_audio_file, handlePlaylist, loadSettings
 from MediaPlayer import (
     MPNowPlayingInfoCenter,
     MPRemoteCommandCenter,
@@ -30,11 +32,14 @@ class AudioPlayerDelegate(NSObject):
             self.player = None
             self.playing = False
             self.artwork_image = None
+            self.artwork_path = None
             self.settings = {"volume": 0.5}
             self.volume = 0.5
             self.playback_timer = None
             self.remote_command_targets = []
             self.track_change_callback = None
+            self.state_change_callback = None
+            self.state_lock = threading.RLock()
         return self
 
     def setup_audio_and_metadata(
@@ -81,10 +86,17 @@ class AudioPlayerDelegate(NSObject):
                 f"No downloaded MP3 tracks found in {self.album_path}"
             )
         track_metadata = self.tracks[self.track_index]
-        jpg_path = os.path.join(
-            self.album_path,
-            f"{os.path.basename(self.album_path)}.jpg"
-        )
+        album_basename = os.path.basename(self.album_path)
+        artwork_candidates = [
+            os.path.join(self.album_path, album_basename + extension)
+            for extension in (".jpg", ".jpeg", ".png", ".webp")
+        ]
+        if not any(os.path.exists(path) for path in artwork_candidates):
+            artwork_candidates.extend(
+                os.path.join(self.album_path, filename)
+                for filename in sorted(os.listdir(self.album_path))
+                if filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+            )
 
         file_url = NSURL.fileURLWithPath_(mp3_path)
         error = None
@@ -105,14 +117,18 @@ class AudioPlayerDelegate(NSObject):
         AppHelper.callAfter(self.registerRemoteCommands)
 
         artwork = None
-        if os.path.exists(jpg_path):
-            self.artwork_image = NSImage.alloc().initByReferencingFile_(jpg_path)
+        for artwork_path in artwork_candidates:
+            if not os.path.exists(artwork_path):
+                continue
+            self.artwork_image = NSImage.alloc().initByReferencingFile_(artwork_path)
             if self.artwork_image and self.artwork_image.isValid():
+                self.artwork_path = artwork_path
                 def artwork_handler(size):
                     return self.artwork_image
 
                 bounding_size = NSSize(600, 600)
                 artwork = MPMediaItemArtwork.alloc().initWithBoundsSize_requestHandler_(bounding_size, artwork_handler)
+                break
 
         center = MPNowPlayingInfoCenter.defaultCenter()
 
@@ -152,6 +168,11 @@ class AudioPlayerDelegate(NSObject):
             )
 
     @objc.python_method
+    def notify_state_change(self):
+        if self.state_change_callback is not None:
+            self.state_change_callback()
+
+    @objc.python_method
     def registerRemoteCommands(self):
         command_center = MPRemoteCommandCenter.sharedCommandCenter()
 
@@ -187,14 +208,22 @@ class AudioPlayerDelegate(NSObject):
         return MPRemoteCommandHandlerStatusSuccess
 
     def handleNextTrackCommand_(self, event):
-        self.next()
+        if self.player:
+            self.next()
         return MPRemoteCommandHandlerStatusSuccess
 
     def handlePreviousTrackCommand_(self, event):
-        self.prev()
+        if self.player:
+            self.prev()
         return MPRemoteCommandHandlerStatusSuccess
 
     def change_track(self, offset):
+        with self.state_lock:
+            self._change_track(offset)
+
+    def _change_track(self, offset):
+        if self.player is None:
+            return
         for step in range(1, len(self.tracks) + 1):
             candidate_index = (
                 self.track_index + offset * step
@@ -265,32 +294,37 @@ class AudioPlayerDelegate(NSObject):
         )
 
     def play(self):
-        if self.player:
-            self.player.prepareToPlay()
-            self.playing = bool(self.player.play())
-            self.update_playback_rate(1.0 if self.playing else 0.0)
+        with self.state_lock:
+            if self.player:
+                self.player.prepareToPlay()
+                self.playing = bool(self.player.play())
+                self.update_playback_rate(1.0 if self.playing else 0.0)
+                self.notify_state_change()
 
     def pause(self):
-        if self.player:
-            self.player.pause()
-            self.playing = False
-            self.update_playback_rate(0.0)
+        with self.state_lock:
+            if self.player:
+                self.player.pause()
+                self.playing = False
+                self.update_playback_rate(0.0)
+                self.notify_state_change()
 
     def resume(self):
         self.play()
 
     @objc.python_method
     def applyVolume(self, new_volume):
-        self.volume = max(0.0, min(1.0, float(new_volume)))
-        if self.player:
-            self.player.setVolume_(self.volume)
-        self.settings["volume"] = self.volume
-        settings_path = os.path.join(
-            os.path.dirname(self.album_path),
-            "settings.json"
-        )
-        with open(settings_path, "w", encoding="utf-8") as settings_file:
-            json.dump(self.settings, settings_file, indent=2)
+        with self.state_lock:
+            self.volume = max(0.0, min(1.0, float(new_volume)))
+            if self.player:
+                self.player.setVolume_(self.volume)
+            self.settings["volume"] = self.volume
+            settings_path = os.path.join(
+                os.path.dirname(self.album_path),
+                "settings.json"
+            )
+            with open(settings_path, "w", encoding="utf-8") as settings_file:
+                json.dump(self.settings, settings_file, indent=2)
 
     @objc.python_method
     def increaseVolume(self, step=0.02):
@@ -313,31 +347,36 @@ class AudioPlayerDelegate(NSObject):
             self.resume()
 
     def playerLoop_(self, timer):
-        if not self.player:
-            return
-        if self.playing and not self.player.isPlaying():
-            self.next()
-        elif self.player.isPlaying():
-            self.update_playback_rate(1.0)
+        with self.state_lock:
+            if not self.player:
+                return
+            if self.playing and not self.player.isPlaying():
+                self.next()
+            elif self.player.isPlaying():
+                self.update_playback_rate(1.0)
 
     def update_playback_rate(self, rate):
-        center = MPNowPlayingInfoCenter.defaultCenter()
-        info = dict(center.nowPlayingInfo() or {})
-        info[MPNowPlayingInfoPropertyPlaybackRate] = float(rate)
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = float(self.player.currentTime())
-        center.setNowPlayingInfo_(info)
-        center.setPlaybackState_(
-            MPNowPlayingPlaybackStatePlaying
-            if rate > 0
-            else MPNowPlayingPlaybackStatePaused
-        )
+        with self.state_lock:
+            if not self.player:
+                return
+            center = MPNowPlayingInfoCenter.defaultCenter()
+            info = dict(center.nowPlayingInfo() or {})
+            info[MPNowPlayingInfoPropertyPlaybackRate] = float(rate)
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = float(self.player.currentTime())
+            center.setNowPlayingInfo_(info)
+            center.setPlaybackState_(
+                MPNowPlayingPlaybackStatePlaying
+                if rate > 0
+                else MPNowPlayingPlaybackStatePaused
+            )
 
 
 class MusicPlayer:
-    def __init__(self, url, comm):
+    def __init__(self, url, comm=None):
         self.url = url
         self.comm = comm
         self.alive = True
+        self.state_change_callback = None
 
         music_root = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -366,6 +405,7 @@ class MusicPlayer:
 
         self.delegate = AudioPlayerDelegate.alloc().init()
         self.delegate.track_change_callback = self.updateExternalNowPlaying
+        self.delegate.state_change_callback = self.updateExternalNowPlaying
         self.delegate.setup_audio_and_metadata(
             self.folder,
             start_index=0,
@@ -390,7 +430,16 @@ class MusicPlayer:
     def stop(self):
         self.alive = False
         self.pause()
+        with self.delegate.state_lock:
+            if self.delegate.player:
+                self.delegate.player.stop()
+                self.delegate.player = None
         AppHelper.callAfter(self.delegate.unregisterRemoteCommands)
+        AppHelper.callAfter(self.clearNowPlaying)
+
+    @objc.python_method
+    def clearNowPlaying(self):
+        MPNowPlayingInfoCenter.defaultCenter().setNowPlayingInfo_(None)
 
     def resume(self):
         self.delegate.resume()
@@ -407,11 +456,44 @@ class MusicPlayer:
     def prev(self):
         self.delegate.prev()
 
-    def updateExternalNowPlaying(self, track_index):
-        self.comm.updateNowPlaying(
-            self.folder,
-            current_index=track_index
-        )
+    def updateExternalNowPlaying(self, track_index=None):
+        if self.comm is not None and track_index is not None:
+            self.comm.updateNowPlaying(
+                self.folder,
+                current_index=track_index
+            )
+        if self.state_change_callback is not None:
+            self.state_change_callback()
+
+    @objc.python_method
+    def setStateChangeCallback(self, callback):
+        self.state_change_callback = callback
+
+    @objc.python_method
+    def getPlaybackState(self):
+        with self.delegate.state_lock:
+            player = self.delegate.player
+            track = self.delegate.tracks[self.delegate.track_index]
+            artwork_path = self.delegate.artwork_path
+            return {
+                "available": player is not None,
+                "hasCartridge": player is not None,
+                "isPlaying": bool(player and player.isPlaying()),
+                "title": track.get("title"),
+                "artist": self.delegate.playlist_metadata.get("artist"),
+                "album": self.delegate.playlist_metadata.get("playlist_title"),
+                "elapsedSeconds": float(player.currentTime()) if player else 0.0,
+                "durationSeconds": float(player.duration()) if player else 0.0,
+                "artworkUrl": (
+                    f"/artwork?album={quote(os.path.basename(self.folder))}"
+                    if artwork_path else None
+                ),
+            }
+
+    @objc.python_method
+    def getArtworkPath(self):
+        with self.delegate.state_lock:
+            return self.delegate.artwork_path
 
     def increaseVolume(self):
         self.delegate.increaseVolume()
@@ -422,11 +504,19 @@ class MusicPlayer:
     def playerLoop(self):
         self.play()
         while self.alive:
-            if not self.delegate.player:
-                break
-            if self.delegate.playing and not self.delegate.player.isPlaying():
+            with self.delegate.state_lock:
+                player = self.delegate.player
+                if player is None:
+                    break
+                should_advance = (
+                    self.delegate.playing
+                    and not player.isPlaying()
+                )
+                is_playing = player.isPlaying()
+
+            if should_advance:
                 self.next()
-            elif self.delegate.player.isPlaying():
+            elif is_playing:
                 self.delegate.update_playback_rate(1.0)
             time.sleep(0.5)
 
