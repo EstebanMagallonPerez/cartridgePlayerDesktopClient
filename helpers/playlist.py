@@ -84,6 +84,7 @@ def _normalizedTrackName(value):
 
 def find_audio_file(folder, title, file_name=None):
     expected_names = set()
+    print("checking for title:", title)
     if title:
         expected_names.add(_normalizedTrackName(title))
     if file_name:
@@ -91,25 +92,32 @@ def find_audio_file(folder, title, file_name=None):
             _normalizedTrackName(os.path.splitext(file_name)[0])
         )
     if not expected_names or not os.path.isdir(folder):
+        print("No expected names or folder does not exist:", folder)
         return None
 
     for filename in os.listdir(folder):
         if filename.lower().endswith(".mp3"):
             stem = os.path.splitext(filename)[0]
             if _normalizedTrackName(stem) in expected_names:
+                print("Found audio file:", os.path.join(folder, filename))  
                 return os.path.join(folder, filename)
+    print("Audio file not found for title:", title)
     return None
 
 
 def _playlistHasAudio(folder, playlist_data):
+    print("Checking if playlist has audio in folder:", folder)
     tracks = [
         track for track in playlist_data.get("tracks", [])
         if isinstance(track, dict) and track.get("title") and track.get("file")
     ]
-    return bool(tracks) and all(
+    print("Tracks to check:", tracks)
+    res = bool(tracks) and all(
         find_audio_file(folder, track["title"], track["file"])
         for track in tracks
     )
+    print("Playlist has audio:", res)
+    return res
 
 
 def clean(name):
@@ -146,10 +154,13 @@ def downloadPlaylist(url, download_dir=music_dir):
             if os.path.isabs(folder_name)
             else os.path.join(download_dir, folder_name)
         )
+
         playlist_path = os.path.join(playlist_folder, "playlist.json")
+
         if os.path.exists(playlist_path):
             with open(playlist_path, "r", encoding="utf-8") as playlist_file:
                 cached = json.load(playlist_file)
+                print(cached)
             if (
                 cached.get("playlist_title", "").startswith("Album -")
                 and _playlistHasAudio(playlist_folder, cached)
